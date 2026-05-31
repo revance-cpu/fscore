@@ -1,24 +1,11 @@
-# flashscore-tennis-http-api
+# Flashscore Tennis HTTP Test API
 
-Unofficial Flashscore tennis HTTP test API for Vercel/FastAPI.
+Unofficial FastAPI/Vercel test wrapper for Flashscore tennis HTTP feeds.
 
-This is meant to test whether Flashscore can be fetched from Vercel/EC2 without Playwright/Chromium. It is **not** a browser renderer. It tries Flashscore's HTTP/XHR-style feed candidates first and falls back to static HTML/SEO parsing for debugging.
+This is meant to test the same kind of browser-free verifier path you can call
+from `propose.py`, without Playwright/Chromium.
 
-## Deploy to Vercel
-
-Upload this folder to GitHub, then import it in Vercel.
-
-Files needed:
-
-```text
-main.py
-app.py
-requirements.txt
-vercel.json
-README.md
-```
-
-## Local run
+## Run locally
 
 ```bash
 python3 -m pip install -r requirements.txt
@@ -31,50 +18,25 @@ Open:
 http://127.0.0.1:3003/
 ```
 
-## Core endpoints
+## Key endpoints
 
-```text
-GET /v2/health
-GET /v2/tennis?date=2026-05-31&source=auto
-GET /v2/tennis/details?date=2026-05-31&tournament=Little%20Rock&home=Colton%20Smith&away=Michael%20Mmoh&proposed=Colton%20Smith
-GET /v2/debug/fetch?source=feed&date=2026-05-31
-GET /v2/debug/raw?source=feed&date=2026-05-31
+```bash
+curl "http://127.0.0.1:3003/v2/health"
+
+curl "http://127.0.0.1:3003/v2/tennis/details?date=2026-05-31&tournament=Little%20Rock&home=Colton%20Smith&away=Michael%20Mmoh&proposed=Colton%20Smith&domain=both&exhaustive=true"
+
+curl "http://127.0.0.1:3003/v2/debug/fetch?date=2026-05-31&source=feed&domain=both&exhaustive=true"
+
+curl "http://127.0.0.1:3003/v2/debug/search?date=2026-05-31&q=Mmoh&domain=both"
 ```
 
-## What to check
+## v1.1 fixes
 
-For the details endpoint, a good response looks like:
+- Fixed tournament parsing: xfeed match rows use `CX` as the home player name, not the tournament. Tournament is now preserved from `ZA` rows.
+- `/v2/tennis/details` defaults to exhaustive mode so it tries every `f_2_0_X` feed candidate before returning `not_found`.
+- Tournament filter is now a ranking bonus instead of a hard reject. Exact player-pair matches show in diagnostics even if Flashscore names the event differently.
+- Added `/v2/debug/search` to search raw feed text for a player/tournament before parsing.
 
-```json
-{
-  "verdict": "verified_win",
-  "verified": true,
-  "safe_to_buy_yes": true
-}
-```
+## Deploy to Vercel
 
-If you see `match_count: 0`, check:
-
-```text
-/v2/debug/raw?source=feed&date=2026-05-31
-```
-
-Look at:
-
-```json
-"contains_delimiters": {"tilde": true, "section": true, "field": true}
-```
-
-If all delimiters are false and the response is an HTML challenge/block page, Flashscore is blocking the serverless HTTP request.
-
-## Env vars
-
-```text
-FLASHSCORE_API_PORT=3003
-FLASHSCORE_API_TIMEOUT=18
-FLASHSCORE_API_CACHE_TTL=25
-FLASHSCORE_DEBUG_FETCH_CHARS=2500
-FLASHSCORE_X_FSIGN=SW9D1eZo
-```
-
-`FLASHSCORE_X_FSIGN` is env-overridable because Flashscore can change it.
+Upload/import this folder to Vercel. `vercel.json` points Vercel to `app.py`, which imports the FastAPI app from `main.py`.

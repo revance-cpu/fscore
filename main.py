@@ -21,6 +21,7 @@ Examples:
   curl "http://127.0.0.1:3003/v2/tennis?date=2026-05-31&source=auto"
   curl "http://127.0.0.1:3003/v2/tennis/details?date=2026-05-31&tournament=Little%20Rock&home=Colton%20Smith&away=Michael%20Mmoh&proposed=Colton%20Smith"
   curl "http://127.0.0.1:3003/v2/debug/fetch?source=feed&date=2026-05-31"
+  curl "http://127.0.0.1:3003/v2/debug/search?date=2026-05-31&q=Mmoh"
 """
 
 import html
@@ -111,7 +112,7 @@ HEADER_PROFILES = [
 
 app = FastAPI(
     title="Flashscore Tennis HTTP Test API",
-    version="1.0.0",
+    version="1.1.0",
     description="Unofficial Flashscore tennis HTTP verifier/debug API for Vercel.",
 )
 app.add_middleware(
@@ -428,13 +429,19 @@ def parse_flashscore_feed(raw: str, source_url: str = "") -> Tuple[List[Dict[str
         if len(debug_sections) < 12:
             debug_sections.append({k: fields[k] for k in list(fields.keys())[:20]})
 
-        # Tournament/category rows often carry ZA/CX style labels.
-        tournament_hint = _first_present(fields, ["ZA", "ZB", "ZC", "CX", "OAI", "TNAME"])
-        if tournament_hint and "AA" not in fields and not fields.get("AE") and not fields.get("AF"):
-            current_tournament = collapse_ws(tournament_hint)
+        # Tournament/category rows carry ZA/ZAF/ZL. Match rows also carry CX,
+        # but CX is usually the HOME PLAYER name in tennis, not the tournament.
+        # The previous parser accidentally used CX as the tournament, causing
+        # rows like Cobolli/Svajda to appear under tournament="Cobolli F." and
+        # causing filters such as "Little Rock" to reject otherwise valid rows.
+        tournament_row_name = _first_present(fields, ["ZA", "TNAME", "OAI"])
+        tournament_row_category = _first_present(fields, ["ZAF", "ZL"])
+        is_match_row = bool(fields.get("AA") or fields.get("AE") or fields.get("AF"))
+        if tournament_row_name and not is_match_row:
+            current_tournament = collapse_ws(tournament_row_name)
             continue
-        if tournament_hint and not current_tournament:
-            current_tournament = collapse_ws(tournament_hint)
+        if tournament_row_name and not current_tournament:
+            current_tournament = collapse_ws(tournament_row_name)
 
         # Common Flashscore mapping: AE/AF players, AG/AH aggregate scores.
         home = _first_present(fields, ["AE", "WN", "WJ", "HOME_NAME", "H"])
@@ -477,7 +484,7 @@ def parse_flashscore_feed(raw: str, source_url: str = "") -> Tuple[List[Dict[str
             "source_url": source_url,
             "id": fields.get("AA") or fields.get("ID") or "",
             "timestamp": parse_int(fields.get("AD")),
-            "tournament": collapse_ws(tournament_hint or current_tournament),
+            "tournament": collapse_ws(current_tournament),
             "status": status,
             "home": collapse_ws(home),
             "away": collapse_ws(away),
@@ -582,8 +589,20 @@ def dedupe_matches(matches: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
-async def fetch_flashscore_matches(date: Optional[str] = None, source: str = "auto", domain: str = "com", max_results: int = MAX_MATCHES_DEFAULT) -> Dict[str, Any]:
-    cache_key = json.dumps({"date": date, "source": source, "domain": domain, "max_results": max_results}, sort_keys=True)
+async def fetch_flashscore_matches(
+    date: Optional[str] = None,
+    source: str = "auto",
+    domain: str = "com",
+    max_results: int = MAX_MATCHES_DEFAULT,
+    stop_after_first_success: bool = True,
+) -> Dict[str, Any]:
+    cache_key = json.dumps({
+        "date": date,
+        "source": source,
+        "domain": domain,
+        "max_results": max_results,
+        "stop_after_first_success": stop_after_first_success,
+    }, sort_keys=True)
     cached = _cache_get(cache_key)
     if cached is not None:
         result = dict(cached)
@@ -629,8 +648,11 @@ async def fetch_flashscore_matches(date: Optional[str] = None, source: str = "au
                     parser_meta.append(meta)
                     if matches:
                         all_matches.extend(matches)
-                        # If feed succeeded, stop early to avoid extra Vercel calls.
-                        if src == "feed":
+                        # Normal list/debug mode stops after the first useful feed to keep Vercel cheap.
+                        # Details/verifier mode can set stop_after_first_success=False to try every
+                        # feed candidate because challengers/ITF/finished matches can live in a
+                        # different f_2_0_X bucket than the first successful feed.
+                        if src == "feed" and stop_after_first_success:
                             all_matches = dedupe_matches(all_matches)[:max_results]
                             result = {
                                 "ok": True,
@@ -662,19 +684,34 @@ async def fetch_flashscore_matches(date: Optional[str] = None, source: str = "au
 
 
 def choose_match(matches: List[Dict[str, Any]], home: str, away: str, tournament: str = "") -> Tuple[Optional[Dict[str, Any]], List[Tuple[int, Dict[str, Any]]]]:
+    """Pick the requested tennis row.
+
+    Tournament text is a bonus, not a hard gate.  Flashscore sometimes exposes
+    challenger/qualifier labels differently than Polymarket ("Little Rock" vs
+    "ATP Challenger Little Rock"), and older parser versions accidentally put
+    the home player into tournament.  Exact player-pair match should still show
+    up in diagnostics even when tournament text is absent/wrong.
+    """
     tournament_norm = norm_text(tournament)
     candidates: List[Tuple[int, Dict[str, Any]]] = []
     for m in matches:
-        if tournament_norm:
-            mt = norm_text(str(m.get("tournament") or ""))
-            if mt and tournament_norm not in mt and mt not in tournament_norm:
-                # Do not hard-reject empty tournament rows.
-                continue
-        score, reversed_order = pair_match_score(home, away, str(m.get("home") or ""), str(m.get("away") or ""))
+        pair_score, reversed_order = pair_match_score(home, away, str(m.get("home") or ""), str(m.get("away") or ""))
+        mt = norm_text(str(m.get("tournament") or ""))
+        tournament_ok = bool(tournament_norm and mt and (tournament_norm in mt or mt in tournament_norm))
+
+        # Keep all non-zero player candidates.  Exact pair is 100; tournament
+        # match adds 10 so an exact Little Rock row wins over a duplicate row.
+        score = pair_score + (10 if tournament_ok else 0)
+        if score <= 0:
+            continue
+
         mm = dict(m)
         if reversed_order:
             mm["_target_order_reversed"] = True
+        if tournament_norm:
+            mm["_tournament_filter_matched"] = tournament_ok
         candidates.append((score, mm))
+
     candidates.sort(key=lambda x: x[0], reverse=True)
     if candidates and candidates[0][0] >= 100:
         return candidates[0][1], candidates
@@ -724,10 +761,12 @@ async def root() -> str:
   <div class="row"><input id="proposed" value="Colton Smith" /> proposed winner</div>
   <div class="row">
     <select id="source"><option>auto</option><option>feed</option><option>html</option></select>
-    <select id="domain"><option>com</option><option>usa</option><option>both</option></select>
+    <select id="domain"><option>com</option><option>both</option><option>usa</option></select>
+    <label><input type="checkbox" id="exhaustive" checked /> exhaustive</label>
     <button onclick="runDetails()">Verify details</button>
     <button onclick="runList()">List matches</button>
     <button onclick="runDebug()">Debug fetch</button>
+    <button onclick="runSearch()">Raw search players</button>
   </div>
   <pre id="out">Ready.</pre>
   <script>
@@ -739,11 +778,13 @@ async def root() -> str:
     function qs() {
       const p = new URLSearchParams();
       for (const id of ['date','tournament','home','away','proposed','source','domain']) p.set(id, document.getElementById(id).value);
+      p.set('exhaustive', document.getElementById('exhaustive').checked ? 'true' : 'false');
       return p.toString();
     }
     function runDetails() { getJson('/v2/tennis/details?' + qs()); }
-    function runList() { getJson('/v2/tennis?date=' + encodeURIComponent(date.value) + '&source=' + source.value + '&domain=' + domain.value); }
-    function runDebug() { getJson('/v2/debug/fetch?date=' + encodeURIComponent(date.value) + '&source=' + source.value + '&domain=' + domain.value); }
+    function runList() { getJson('/v2/tennis?date=' + encodeURIComponent(date.value) + '&source=' + source.value + '&domain=' + domain.value + '&exhaustive=' + (exhaustive.checked ? 'true' : 'false')); }
+    function runDebug() { getJson('/v2/debug/fetch?date=' + encodeURIComponent(date.value) + '&source=' + source.value + '&domain=' + domain.value + '&exhaustive=' + (exhaustive.checked ? 'true' : 'false')); }
+    function runSearch() { getJson('/v2/debug/search?date=' + encodeURIComponent(date.value) + '&source=feed&domain=' + domain.value + '&q=' + encodeURIComponent(home.value.split(' ').slice(-1)[0])); }
   </script>
 </body>
 </html>
@@ -755,6 +796,7 @@ async def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "service": "flashscore-tennis-http-test-api",
+        "version": "1.1.0",
         "python_compatible": "3.9+",
         "cache_ttl_seconds": CACHE_TTL_SECONDS,
         "x_fsign_set": bool(FLASHSCORE_X_FSIGN),
@@ -763,6 +805,12 @@ async def health() -> Dict[str, Any]:
             "/v2/tennis/details",
             "/v2/debug/fetch",
             "/v2/debug/raw",
+            "/v2/debug/search",
+        ],
+        "fixes": [
+            "tournament parser now preserves ZA tournament rows instead of using CX home-player value",
+            "details endpoint can exhaust all f_2_0_X feed candidates",
+            "tournament filter is diagnostic/bonus instead of hiding exact player-pair matches",
         ],
     }
 
@@ -773,12 +821,13 @@ async def tennis(
     source: str = Query("auto", description="auto, feed, or html"),
     domain: str = Query("com", description="com, usa, or both"),
     max_results: int = Query(MAX_MATCHES_DEFAULT, ge=1, le=1000),
+    exhaustive: bool = Query(False, description="Try all feed candidates instead of stopping after first successful feed."),
 ) -> Dict[str, Any]:
     if source not in {"auto", "feed", "xfeed", "html"}:
         raise HTTPException(400, "source must be auto, feed, xfeed, or html")
     if domain not in {"com", "usa", "both"}:
         raise HTTPException(400, "domain must be com, usa, or both")
-    return await fetch_flashscore_matches(date=date, source=source, domain=domain, max_results=max_results)
+    return await fetch_flashscore_matches(date=date, source=source, domain=domain, max_results=max_results, stop_after_first_success=not exhaustive)
 
 
 @app.get("/v2/tennis/details")
@@ -791,8 +840,15 @@ async def tennis_details(
     source: str = Query("auto", description="auto, feed, or html"),
     domain: str = Query("com", description="com, usa, or both"),
     max_results: int = Query(MAX_MATCHES_DEFAULT, ge=1, le=1000),
+    exhaustive: bool = Query(True, description="Try every feed bucket before returning not_found."),
 ) -> Dict[str, Any]:
-    data = await fetch_flashscore_matches(date=date, source=source, domain=domain, max_results=max_results)
+    data = await fetch_flashscore_matches(
+        date=date,
+        source=source,
+        domain=domain,
+        max_results=max_results,
+        stop_after_first_success=not exhaustive,
+    )
     matches = data.get("matches") or []
     match, candidates = choose_match(matches, home, away, tournament=tournament)
     nearest = []
@@ -847,9 +903,10 @@ async def debug_fetch(
     date: Optional[str] = Query(None),
     source: str = Query("feed", description="feed, html, or auto"),
     domain: str = Query("com", description="com, usa, or both"),
+    exhaustive: bool = Query(False, description="Try every feed candidate."),
 ) -> Dict[str, Any]:
     # Same fetch path as normal endpoint, but it returns attempts and parser metadata.
-    return await fetch_flashscore_matches(date=date, source=source, domain=domain, max_results=50)
+    return await fetch_flashscore_matches(date=date, source=source, domain=domain, max_results=50, stop_after_first_success=not exhaustive)
 
 
 @app.get("/v2/debug/raw")
@@ -878,6 +935,74 @@ async def debug_raw(
         "sample_start": text[:DEBUG_FETCH_CHARS],
         "sample_end": text[-DEBUG_FETCH_CHARS:] if len(text) > DEBUG_FETCH_CHARS else "",
         "contains_delimiters": {"tilde": "~" in text, "section": "¬" in text, "field": "÷" in text},
+    }
+
+
+@app.get("/v2/debug/search")
+async def debug_search(
+    q: str = Query(..., description="Raw text to search for, e.g. Mmoh or Little Rock"),
+    date: Optional[str] = Query(None),
+    source: str = Query("feed", description="feed or html"),
+    domain: str = Query("com", description="com, usa, or both"),
+    profile: str = Query("desktop", description="desktop, flashscoreusa, or googlebot"),
+    context_chars: int = Query(220, ge=20, le=1000),
+) -> Dict[str, Any]:
+    """Search raw Flashscore responses before parsing.
+
+    This is the fastest way to answer: did Flashscore return this tournament/player
+    at all, or did our parser/filter miss it?
+    """
+    domains_to_try = [domain] if domain in DOMAINS else ["com", "usa"]
+    profiles = dict(HEADER_PROFILES)
+    headers_template = dict(profiles.get(profile, HEADERS))
+    needle = q or ""
+    needle_l = strip_accents(needle).lower()
+    attempts: List[Dict[str, Any]] = []
+    hits: List[Dict[str, Any]] = []
+
+    for dk in domains_to_try:
+        urls = build_feed_urls(dk, date) if source in {"feed", "xfeed"} else build_html_urls(dk, date)
+        base = DOMAINS.get(dk, DOMAINS["com"])
+        for url in urls:
+            h = dict(headers_template)
+            h["Origin"] = base
+            h["Referer"] = base.rstrip("/") + "/tennis/"
+            got = await fetch_text(url, headers=h)
+            text = got.pop("text", "")
+            text_norm = strip_accents(text).lower()
+            idxs = []
+            start = 0
+            while needle_l and True:
+                idx = text_norm.find(needle_l, start)
+                if idx < 0:
+                    break
+                idxs.append(idx)
+                start = idx + max(1, len(needle_l))
+                if len(idxs) >= 20:
+                    break
+            attempt = dict(got)
+            attempt.update({"source": source, "domain": dk, "profile": profile, "hit_count": len(idxs)})
+            attempts.append(attempt)
+            for idx in idxs[:10]:
+                lo = max(0, idx - context_chars)
+                hi = min(len(text), idx + len(needle) + context_chars)
+                hits.append({
+                    "url": got.get("url") or url,
+                    "domain": dk,
+                    "profile": profile,
+                    "index": idx,
+                    "context": text[lo:hi],
+                })
+
+    return {
+        "ok": bool(hits),
+        "query": q,
+        "date": date,
+        "source": source,
+        "domain": domain,
+        "hit_count": len(hits),
+        "hits": hits,
+        "attempts": attempts,
     }
 
 
